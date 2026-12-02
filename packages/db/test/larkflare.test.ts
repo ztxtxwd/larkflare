@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { after, before, test } from 'node:test'
-import { BlobRef, ConfigError, createClient, type Larkflare, type LarkflareConfig } from '../src/index.js'
+import { BlobRef, ConfigError, createClient, ValidationError, type Larkflare, type LarkflareConfig } from '../src/index.js'
 import { blobKindFromName, parseJsonEnvelope, parseSpillMarker } from '../src/blob.js'
 import { FakeFeishu } from './fake-feishu.js'
 
@@ -783,3 +783,56 @@ for (const brand of ['larkbase', 'bitedb'] as const) {
     }
   })
 }
+
+test('a catalog row deleted behind the table is recreated instead of failing the write', async () => {
+  const client = makeClient()
+  const table = client.useDatabase('catalog_self_heal').defineTable('items', { title: 'text' })
+  await table.insertOne({ title: 'first' })
+  // Flush so the catalog row for the table is definitely on the server
+  // before it gets deleted.
+  await table.flush()
+
+  // Delete the catalog row that describes the table, the way a stray cleanup
+  // or another operator would.
+  const catalogBase = [...fake.bases.values()].find((base) => base.name === '__larkflare_catalog__')!
+  const catalogTables = [...catalogBase.tables.values()].find((entry) => entry.name === 'tables')!
+  const entry = [...catalogTables.records.values()].find(
+    (record) => record.fields.database === 'catalog_self_heal' && record.fields.name === 'items',
+  )
+  assert.ok(entry, 'the catalog must hold a row for the table')
+  catalogTables.records.delete(entry.record_id)
+
+  // Feishu answers the next catalog write with 1254043 RecordIdNotFound.
+  // The catalog has to read that as "gone" and recreate the row — otherwise
+  // the table stays unusable for good, because the code that would repair it
+  // never runs.
+  table.defineSchema({ title: 'text', body: 'text' })
+  await table.ensure()
+
+  await table.insertOne({ title: 'second' })
+  await table.flush()
+  assert.equal(await table.count(), 2)
+
+  // The recreated row is a real one: the table still resolves from it.
+  const reconnected = makeClient()
+  const recovered = reconnected.useDatabase('catalog_self_heal').defineTable('items', { title: 'text' })
+  assert.equal(await recovered.count(), 2)
+})
+
+test('concurrent inserts of one _id leave exactly one row', async () => {
+  const client = makeClient()
+  const table = client.useDatabase('duplicate_ids').defineTable('items', { title: 'text' })
+
+  // The location cache only knows about ids a read has located, so two
+  // concurrent inserts used to both miss it and both create a row.
+  await assert.rejects(
+    Promise.all([
+      table.insertOne({ _id: 'fixed', title: 'first' }),
+      table.insertOne({ _id: 'fixed', title: 'second' }),
+    ]),
+    (error: unknown) => error instanceof ValidationError && /Duplicate _id/.test(error.message),
+  )
+
+  const rows = await table.find({ _id: 'fixed' }).toArray()
+  assert.equal(rows.length, 1)
+})

@@ -4,7 +4,7 @@ import {
   LEGACY_CATALOG_NAMES,
   LEGACY_DATABASE_PREFIXES,
 } from './config.js'
-import { FeishuApiError, NotFoundError, ValidationError } from './errors.js'
+import { isRecordGone, NotFoundError, ValidationError } from './errors.js'
 import type { FeishuClient } from './feishu.js'
 import type { Logger } from './logger.js'
 import type { DatabaseMeta, TableMeta } from './meta.js'
@@ -551,5 +551,8 @@ function textValue(value: unknown): string {
 }
 
 function isMissingRecord(err: unknown): boolean {
-  return err instanceof FeishuApiError && (err.apiCode === 1254002 || err.apiCode === 1254040 || err.status === 404)
+  // The catalog row can be deleted out from under us. Feishu answers that
+  // with 1254043 (RecordIdNotFound), so the self-heal below has to recognise
+  // it — otherwise a lost catalog row makes the table permanently unusable.
+  return isRecordGone(err)
 }

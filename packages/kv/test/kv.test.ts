@@ -23,6 +23,7 @@ interface Context {
   fake: FakeFeishu
   client: Larkflare
   kv: KV
+  credentials: { appId: string; appSecret: string }
   cleanup: () => Promise<void>
 }
 
@@ -42,6 +43,8 @@ async function setup(options: { listScanLimit?: number } = {}): Promise<Context>
     fake,
     client,
     kv,
+    /** The same credentials, for a second client on the same fake. */
+    credentials: { appId: 'test-app', appSecret: 'test-secret' },
     cleanup: async () => {
       await client.close().catch(() => {})
       await fake.stop()
@@ -524,6 +527,83 @@ test('listScanLimit is enforced with LarkflareError code ListScanLimitExceeded',
       (error: unknown) =>
         error instanceof LarkflareError && error.code === 'ListScanLimitExceeded',
     )
+  } finally {
+    await context.cleanup()
+  }
+})
+
+test('a key deleted by another client reads back as missing, not as an error', async () => {
+  const context = await setup()
+  try {
+    const ns = await context.kv.createNamespace('shared')
+
+    await ns.put('gone', 'value')
+    assert.equal(await ns.get('gone'), 'value')
+
+    // A second client, the way a second serverless instance or another
+    // process would be. It deletes the row behind the first client's back.
+    const other = createClient({
+      appId: context.credentials.appId,
+      appSecret: context.credentials.appSecret,
+      domain: context.fake.url,
+      bitableQps: 100,
+      driveQps: 100,
+      batchWindowMs: 0,
+      catalogFlushMs: 0,
+    })
+    const otherKv = createKV({ client: other })
+    const otherNs = await otherKv.createNamespace('shared')
+    await otherNs.delete('gone')
+
+    // The first client still has the record location cached. Feishu answers
+    // the stale read with 1254043 RecordIdNotFound, which has to read as
+    // "missing" rather than blow up.
+    assert.equal(await ns.get('gone'), null)
+    assert.deepEqual(await ns.getWithMetadata('gone'), { value: null, metadata: null })
+  } finally {
+    await context.cleanup()
+  }
+})
+
+test('delete removes every row for a key, so a key cannot outlive its own delete', async () => {
+  const context = await setup()
+  try {
+    const ns = await context.kv.createNamespace('shared')
+    await ns.put('dup', 'first')
+
+    // A second client has a cold location cache, so it does not see the row
+    // the first client wrote and inserts a second one for the same key.
+    // Bitable has no unique index, which is what makes this possible.
+    const other = createClient({
+      appId: context.credentials.appId,
+      appSecret: context.credentials.appSecret,
+      domain: context.fake.url,
+      bitableQps: 100,
+      driveQps: 100,
+      batchWindowMs: 0,
+      catalogFlushMs: 0,
+    })
+    const otherTable = other
+      .useDatabase('kv:shared')
+      .defineTable(KV_ENTRIES_TABLE, KV_ENTRIES_SCHEMA)
+    await otherTable.ensure()
+    await otherTable.insertOne({
+      _id: 'dup',
+      encoding: 'utf8',
+      value: 'second',
+      data: null,
+      metadata: null,
+      expiration: null,
+    })
+
+    const listed = await ns.list()
+    assert.equal(listed.keys.filter((key) => key.name === 'dup').length, 2)
+
+    // Deleting only one of the two rows would leave the key readable.
+    await ns.delete('dup')
+    assert.equal(await ns.get('dup'), null)
+    const after = await ns.list()
+    assert.equal(after.keys.filter((key) => key.name === 'dup').length, 0)
   } finally {
     await context.cleanup()
   }

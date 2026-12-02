@@ -7,7 +7,7 @@ import {
   type LinkResolver,
 } from './codec.js'
 import type { Database } from './database.js'
-import { LarkflareError, NotFoundError, UnsupportedError, ValidationError } from './errors.js'
+import { isRecordGone, LarkflareError, NotFoundError, UnsupportedError, ValidationError } from './errors.js'
 import type { FeishuFieldInfo, FeishuRecordInfo } from './feishu.js'
 import type { StoredField, TableMeta } from './meta.js'
 import { totalRows } from './meta.js'
@@ -39,7 +39,7 @@ import type {
   UpdateSpec,
   WithId,
 } from './types.js'
-import { Mutex, Semaphore, generateId, isSafePropertyKey, randomUUID, setOwn, truncate } from './util.js'
+import { Mutex, Semaphore, generateId, isSafePropertyKey, randomUUID, setOwn, stripeIndex, truncate } from './util.js'
 
 interface RecordLocation {
   shardIndex: number
@@ -61,7 +61,8 @@ interface InsertItem {
 
 type InsertResult = WithId<Document>
 
-const NOT_FOUND_CODES = new Set([1254002, 1254040, 1254041])
+/** Mutex stripes guarding inserts that carry a caller-supplied `_id`. */
+const INSERT_STRIPES = 64
 
 export class Table<T extends Document = Document> {
   readonly database: Database
@@ -83,6 +84,13 @@ export class Table<T extends Document = Document> {
   private readonly idCache = new Map<string, RecordLocation>()
   private readonly recordCache = new Map<string, RecordLocation>()
   private readonly maxCacheSize = 10000
+
+  /**
+   * Serialises inserts that carry a caller-supplied `_id`. Bitable has no
+   * unique index, so the only defence against two rows sharing an id is to
+   * let the second one see the first one's result.
+   */
+  private readonly insertStripes = Array.from({ length: INSERT_STRIPES }, () => new Mutex())
 
   private insertBatcher: Batcher<InsertItem, InsertResult>
   private readonly linkResolver: LinkResolver
@@ -890,12 +898,23 @@ export class Table<T extends Document = Document> {
     if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc instanceof Date || Buffer.isBuffer(doc)) {
       throw new ValidationError('insertOne expects a plain document object')
     }
-    const meta = await this.ensure()
     const providedId = (doc as Document)._id
     if (providedId !== undefined && typeof providedId !== 'string') {
       throw new ValidationError('_id must be a string')
     }
-    const id = providedId && providedId.length > 0 ? providedId : generateId()
+    if (providedId && providedId.length > 0) {
+      // The duplicate check below reads the location cache, which only knows
+      // about ids a read has already located. Two concurrent inserts of the
+      // same id would both miss it and both create a row. Serialising
+      // same-id inserts lets the second one see the first one's row.
+      const stripe = this.insertStripes[stripeIndex(providedId, this.insertStripes.length)]!
+      return stripe.runExclusive(() => this.insertWithId(doc, providedId))
+    }
+    return this.insertWithId(doc, generateId())
+  }
+
+  private async insertWithId(doc: T, id: string): Promise<WithId<T>> {
+    const meta = await this.ensure()
     if (this.idCache.has(id)) {
       throw new ValidationError(`Duplicate _id "${id}" in table "${this.name}"`)
     }
@@ -1532,7 +1551,7 @@ export class Table<T extends Document = Document> {
             fields: record.fields,
           }
         } catch (err) {
-          if (!isNotFound(err)) throw err
+          if (!isRecordGone(err)) throw err
           this.idCache.delete(id)
           this.recordCache.delete(cached.recordId)
         }
@@ -1603,7 +1622,7 @@ export class Table<T extends Document = Document> {
             fields: record.fields,
           }
         } catch (err) {
-          if (!isNotFound(err)) throw err
+          if (!isRecordGone(err)) throw err
           this.recordCache.delete(recordId)
           if (cached.logicalId) this.idCache.delete(cached.logicalId)
         }
@@ -1626,7 +1645,7 @@ export class Table<T extends Document = Document> {
           shardTableId: shard.tableId,
         }
       } catch (err) {
-        if (!isNotFound(err)) throw err
+        if (!isRecordGone(err)) throw err
       }
     }
     return null
@@ -2022,11 +2041,6 @@ function normalizeReturnDocument(options: UpdateOptions | undefined): 'before' |
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-function isNotFound(err: unknown): boolean {
-  const code = (err as any)?.apiCode ?? (err as any)?.code
-  return NOT_FOUND_CODES.has(Number(code)) || (err as any)?.status === 404
 }
 
 function isFieldNameConflict(err: unknown): boolean {

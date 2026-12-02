@@ -86,7 +86,7 @@ const kv = createKV({ client, listScanLimit: 200_000 })
 | `put(key, value, options?)` | 写入或覆盖一个 key |
 | `get(key)` / `get(key, type)` / `get(key, options)` | 读取，默认 `text` |
 | `getWithMetadata(...)` | 同上，同时返回 metadata |
-| `delete(key)` | 幂等删除 |
+| `delete(key)` | 幂等删除；会删掉该 key 的全部行 |
 | `list(options?)` | 前缀过滤、游标分页、按 key 字典序遍历 |
 
 `put` 接受 `string`、`ArrayBuffer`、`ArrayBufferView`（含 `Buffer` / `Uint8Array`）与 `ReadableStream<Uint8Array>`。`KVPutOptions`：`expiration?`、`expirationTtl?`（互斥，至少 60 秒后）与 `metadata?`（JSON，序列化后不超过 1024 字节）。
@@ -128,7 +128,7 @@ const kv = createKV({ client, listScanLimit: 200_000 })
 - **直读 Bitable**：没有边缘缓存，`cacheTtl` 会被接受但忽略；每次 `get` 都直接读 Bitable（大值再从云盘取回）。
 - **过期行只隐藏不删除**：`get` / `getWithMetadata` / `list` 会过滤 `expiration <= now` 的行，但适配器不会主动删除它们；需要回收时请自行清理 `entries`。
 - **`list` 扫描整个命名空间**：Bitable 没有 key 前缀索引，`list` 会扫描命名空间后再在客户端过滤、排序与分页；单次超过 `listScanLimit` 会报错。
-- **写入只在进程内串行**：新 key 的 find + write 路径按 key 哈希到 64 个互斥条之一，避免同一进程的并发 `put` 产生重复行；跨进程没有服务端唯一约束。
+- **写入只在进程内串行**：新 key 的 find + write 路径按 key 哈希到 64 个互斥条之一，避免同一进程的并发 `put` 产生重复行；跨进程没有服务端唯一约束。`delete` 会删掉该 key 的全部行，所以即使跨进程留下了重复行，key 也不会活过自己的删除。
 - **最后写入胜出**：并发覆盖同一 key 时没有 CAS 或版本号，最终值是最后完成的写入。
 - **没有批量端点**：Workers KV 的批量读写 API 未实现，逐 key 调用即可。
 

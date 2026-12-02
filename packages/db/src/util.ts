@@ -66,6 +66,16 @@ export class Mutex {
   }
 }
 
+/** FNV-1a over the key's UTF-8 bytes, folded into a mutex stripe index. */
+export function stripeIndex(key: string, stripes: number): number {
+  let hash = 0x811c9dc5
+  for (const byte of Buffer.from(key, 'utf8')) {
+    hash ^= byte
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0) % stripes
+}
+
 /** Simple token bucket used to stay under Feishu rate limits. */
 export class TokenBucket {
   private tokens: number

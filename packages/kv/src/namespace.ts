@@ -173,7 +173,11 @@ export class KVNamespace {
   async delete(key: string): Promise<void> {
     validateKey(key)
     const table = await this.entries()
-    await table.deleteOne({ _id: key })
+    // Remove every row for the key, not just the first one. Bitable has no
+    // unique index, so two processes can both create the same key; deleting
+    // only the first duplicate would leave the key alive and readable after
+    // its own delete.
+    await table.deleteMany({ _id: key })
   }
 
   get(key: string): Promise<string | null>

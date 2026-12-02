@@ -435,7 +435,9 @@ export class FakeFeishu {
       if (method === 'GET') {
         const record = table.records.get(recordId)
         if (!record) {
-          this.apiError(res, 1254040, 'record not found')
+          // The real API answers a missing record with 1254043 RecordIdNotFound.
+          // Matching it here keeps the harness honest about what callers see.
+          this.apiError(res, 1254043, 'RecordIdNotFound')
           return
         }
         this.ok(res, { record: this.serializeRecord(base, table, record) })
@@ -444,7 +446,7 @@ export class FakeFeishu {
       if (method === 'PUT') {
         const record = table.records.get(recordId)
         if (!record) {
-          this.apiError(res, 1254040, 'record not found')
+          this.apiError(res, 1254043, 'RecordIdNotFound')
           return
         }
         Object.assign(record.fields, parsedBody?.fields ?? {})

@@ -8,8 +8,8 @@ import {
   type Table,
 } from '@larkflare/db'
 import { readBody } from './body.js'
-import { decodeCursor, encodeCursor, validateKey } from './keys.js'
-import type { Mutex } from './mutex.js'
+import { decodeCursor, encodeCursor, stripeIndex, validateKey } from './keys.js'
+import { Mutex } from './mutex.js'
 import type { PublicUrlPool } from './public-url-pool.js'
 import {
   R2_OBJECTS_SCHEMA,
@@ -34,6 +34,9 @@ export interface R2BucketContext {
 const DEFAULT_LIST_LIMIT = 1000
 const MAX_LIST_LIMIT = 1000
 const MAX_FILE_NAME_LENGTH = 200
+
+/** Mutex stripes guarding the find-then-write half of a put, per key. */
+const WRITE_STRIPES = 64
 
 const CONTENT_TYPES: Record<string, string> = {
   png: 'image/png',
@@ -278,6 +281,13 @@ export class R2Bucket {
   private readonly publicUrls: PublicUrlPool
   private readonly listScanLimit: number
 
+  /**
+   * Serialises the find-then-write half of a put per key. Feishu media
+   * uploads are already serialised by `uploadMutex`, but the row lookup and
+   * the row write are two separate calls and have to be atomic together.
+   */
+  private readonly writeStripes = Array.from({ length: WRITE_STRIPES }, () => new Mutex())
+
   private tableInstance?: Table
   private baseTokenValue?: string
   private ensurePromise?: Promise<void>
@@ -340,8 +350,59 @@ export class R2Bucket {
     const metadata = normalizeMetadata(options.metadata)
     const contentType = resolveContentType(key, options.contentType)
     const fileName = makeFileName(key, options.fileName, contentType)
+    const etag = sha256Hex(bytes)
 
     const table = await this.objects()
+    // Serialise find-then-write per key. Bitable has no unique index, so
+    // without this two puts of the same key both miss the lookup and both
+    // insert a row — and the second delete would leave the key alive.
+    const stripe = this.writeStripes[stripeIndex(key, this.writeStripes.length)]!
+    return stripe.runExclusive(async () => {
+      const existing = await this.findObject(table, key)
+      const existingToken = existing ? firstAttachmentToken(existing.data) : undefined
+
+      // Byte-identical content is already stored: reuse its media instead of
+      // uploading a second copy. Feishu exposes no media-delete API, so every
+      // redundant upload would be orphaned in Drive for good.
+      const fileToken =
+        existing && existing.etag === etag && existingToken
+          ? existingToken
+          : await this.uploadMedia(bytes, fileName, contentType)
+
+      const lastModified = new Date()
+      const fields = {
+        data: [{ file_token: fileToken }],
+        size: bytes.byteLength,
+        etag,
+        content_type: contentType,
+        metadata,
+        updated_at: lastModified,
+      }
+
+      if (existing) {
+        await table.updateOne({ _id: key }, fields)
+      } else {
+        try {
+          await table.insertOne({ _id: key, ...fields })
+        } catch (error) {
+          if (!isDuplicateIdError(error)) throw error
+          await table.updateOne({ _id: key }, fields)
+        }
+      }
+
+      return {
+        key,
+        size: bytes.byteLength,
+        etag,
+        contentType,
+        metadata,
+        lastModified,
+        fileToken,
+      }
+    })
+  }
+
+  private async uploadMedia(bytes: Buffer, fileName: string, contentType: string): Promise<string> {
     const parentType = mediaType(contentType).startsWith('image/') ? 'bitable_image' : 'bitable_file'
     const uploaded = await this.uploadMutex.runExclusive(() =>
       this.client.uploadMedia({
@@ -351,39 +412,7 @@ export class R2Bucket {
         parentType,
       }),
     )
-
-    const etag = sha256Hex(bytes)
-    const lastModified = new Date()
-    const fields = {
-      data: [{ file_token: uploaded.fileToken }],
-      size: bytes.byteLength,
-      etag,
-      content_type: contentType,
-      metadata,
-      updated_at: lastModified,
-    }
-
-    const existing = await this.findObject(table, key)
-    if (existing) {
-      await table.updateOne({ _id: key }, fields)
-    } else {
-      try {
-        await table.insertOne({ _id: key, ...fields })
-      } catch (error) {
-        if (!isDuplicateIdError(error)) throw error
-        await table.updateOne({ _id: key }, fields)
-      }
-    }
-
-    return {
-      key,
-      size: bytes.byteLength,
-      etag,
-      contentType,
-      metadata,
-      lastModified,
-      fileToken: uploaded.fileToken,
-    }
+    return uploaded.fileToken
   }
 
   async headObject(key: string): Promise<R2HeadObjectResult> {
@@ -416,10 +445,15 @@ export class R2Bucket {
   async deleteObject(key: string): Promise<boolean> {
     validateKey(key)
     const table = await this.objects()
-    const row = await this.findObject(table, key)
-    const fileToken = row ? firstAttachmentToken(row.data) : undefined
-    const result = await table.deleteOne({ _id: key })
-    if (fileToken) this.publicUrls.invalidate(fileToken)
+    const rows = await table.find({ _id: key }).toArray()
+    // Remove every row for the key, not just the first one. Bitable has no
+    // unique index, so a key can end up with duplicate rows; deleting only
+    // one of them would leave the object readable after its own delete.
+    const result = await table.deleteMany({ _id: key })
+    for (const row of rows) {
+      const fileToken = firstAttachmentToken(row.data)
+      if (fileToken) this.publicUrls.invalidate(fileToken)
+    }
     return result.deletedCount > 0
   }
 

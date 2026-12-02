@@ -315,11 +315,15 @@ test('aggregate functions, GROUP BY, HAVING and aggregate ordering', async () =>
         SELECT region, SUM(amount) / COUNT(*) AS average
         FROM sales
         GROUP BY region
-        ORDER BY average DESC
+        ORDER BY average DESC, region
       `)
       .all()
     assert.deepEqual(derived.results, [
-      { region: 'eu', average: 20.5 },
+      // SQLite integer-divides when both operands are integers, so the eu
+      // group averages 41 / 2 = 20, not 20.5. Both groups land on 20, so
+      // the secondary sort key is what fixes the order — a tie has no
+      // defined order in SQLite either.
+      { region: 'eu', average: 20 },
       { region: 'us', average: 20 },
     ])
 
@@ -650,6 +654,86 @@ test('unsupported SQL and malformed input fail loudly', async () => {
       .then(() => null)
       .catch((err: unknown) => err)
     assert.ok(error instanceof D1Error)
+  } finally {
+    await stop()
+  }
+})
+
+test('integer division truncates and numeric affinity matches text against a number', async () => {
+  const { db, stop } = await harness('sql_affinity')
+  try {
+    await db.exec(`
+      CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, label TEXT);
+      INSERT INTO t (n, label) VALUES (5, 'five'), (7, 'seven');
+    `)
+
+    // SQLite integer-divides when both operands are integers.
+    const quotient = await db.prepare('SELECT 7 / 2 AS q, 7 % 2 AS r').all()
+    assert.deepEqual(quotient.results, [{ q: 3, r: 1 }])
+
+    // SQLite applies the column's affinity before comparing, so an INTEGER
+    // column matches the text '5'.
+    const byText = await db.prepare('SELECT id FROM t WHERE n = ?').bind('5').all()
+    assert.deepEqual(byText.results, [{ id: 1 }])
+
+    const byNumber = await db.prepare('SELECT id FROM t WHERE n = ?').bind(5).all()
+    assert.deepEqual(byNumber.results, [{ id: 1 }])
+
+    const greater = await db.prepare('SELECT id FROM t WHERE n > ? ORDER BY id').bind('4').all()
+    assert.deepEqual(greater.results, [{ id: 1 }, { id: 2 }])
+  } finally {
+    await stop()
+  }
+})
+
+test('concurrent inserts mint distinct row ids', async () => {
+  const { db, stop } = await harness('sql_rowid')
+  try {
+    await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)')
+
+    // The row id comes from the current maximum, so two inserts that overlap
+    // used to allocate the same id and both land in the table.
+    await Promise.all([
+      db.prepare('INSERT INTO t (v) VALUES (?)').bind('a').run(),
+      db.prepare('INSERT INTO t (v) VALUES (?)').bind('b').run(),
+    ])
+
+    const rows = await db.prepare('SELECT id, v FROM t ORDER BY id').all()
+    assert.equal(rows.results.length, 2)
+    assert.deepEqual(
+      rows.results.map((row: any) => row.id),
+      [1, 2],
+    )
+  } finally {
+    await stop()
+  }
+})
+
+test('ORDER BY with an ordinal sorts by that select item', async () => {
+  const { db, stop } = await harness('sql_ordinal')
+  try {
+    await db.exec(`
+      CREATE TABLE t (a INTEGER, b TEXT);
+      INSERT INTO t (a, b) VALUES (3, 'c'), (1, 'a'), (2, 'b');
+    `)
+
+    // Sorting by the constant 1 raises no error but returns the rows in
+    // whatever order they arrived in.
+    const byOrdinal = await db.prepare('SELECT a, b FROM t ORDER BY 1').all()
+    assert.deepEqual(
+      byOrdinal.results.map((row: any) => row.a),
+      [1, 2, 3],
+    )
+
+    const bySecond = await db.prepare('SELECT a, b FROM t ORDER BY 2').all()
+    assert.deepEqual(
+      bySecond.results.map((row: any) => row.b),
+      ['a', 'b', 'c'],
+    )
+
+    // An ordinal past the select list is left alone, like SQLite.
+    const outOfRange = await db.prepare('SELECT a FROM t ORDER BY 9').all()
+    assert.equal(outOfRange.results.length, 3)
   } finally {
     await stop()
   }

@@ -99,10 +99,21 @@ console.log(results)
 - **查询**：`SELECT [DISTINCT] ... FROM ... [WHERE] [GROUP BY ...] [HAVING ...] [ORDER BY] [LIMIT [OFFSET]]`。
 - **连接**：`[INNER] JOIN`、`LEFT [OUTER] JOIN`、`CROSS JOIN`，支持 `AS` 别名与 `table.column` 限定引用；`ON` 里不能有聚合。
 - **表达式**：`AND` / `OR` / `NOT`、`= != <> < <= > >=`、`IN`、`LIKE`、`IS [NOT] NULL`、`+ - * / %`、`||`、括号、`?` 参数。
-- **聚合**：`COUNT(*)`、`COUNT(col)`、`SUM`、`AVG`、`MIN`、`MAX`，支持 `GROUP BY` / `HAVING`，允许与算术组合，例如 `SUM(amount) / COUNT(*)`。`ORDER BY` 可以使用真实列、`SELECT` 别名或聚合表达式。
+- **聚合**：`COUNT(*)`、`COUNT(col)`、`SUM`、`AVG`、`MIN`、`MAX`，支持 `GROUP BY` / `HAVING`，允许与算术组合，例如 `SUM(amount) / COUNT(*)`。`ORDER BY` 可以使用真实列、`SELECT` 别名或聚合表达式，也可以用序号（`ORDER BY 1` 表示按第 1 个 select 项排序）。
 - **类型**：`INTEGER`、`REAL`、`NUMERIC`、`TEXT`、`BLOB`、`BOOLEAN`、`JSON`（后两者是 Larkflare 扩展）。
 
-不支持的语法（会明确报错，而不是静默降级）：`RIGHT` / `FULL` / `NATURAL JOIN`、`USING`、`ON DELETE` / `ON UPDATE` 动作、子查询、`UNION`、`ALTER TABLE`、`CREATE INDEX`、`RETURNING`、事务（`BEGIN` / `COMMIT` / `ROLLBACK`）。
+不支持的语法（会明确报错，而不是静默降级）：`RIGHT` / `FULL` / `NATURAL JOIN`、`USING`、`ON DELETE` / `ON UPDATE` 动作、子查询、`UNION`、`ALTER TABLE`、`CREATE INDEX`、`RETURNING`、事务（`BEGIN` / `COMMIT` / `ROLLBACK`）、`CASE WHEN`、`CAST(x AS t)`、`COUNT(DISTINCT x)`、`BETWEEN`、`EXISTS`。
+
+### 与 SQLite 的差异
+
+这一节列的是**行为不一致**的地方，不是「不支持」的语法——下面这些写法能解析、能执行，但结果和 SQLite 不同：
+
+- **没有标量函数**。`length()`、`COALESCE()`、`IFNULL()`、`UPPER()`、`SUBSTR()`、`REPLACE()`、`TRIM()`、`ABS()`、`ROUND()`、`INSTR()`、`TYPEOF()`、`HEX()`、`PRINTF()`、`DATE()`、`IIF()`、`JSON_EXTRACT()` 等一律报 `unknown function`，只支持聚合函数 `COUNT` / `SUM` / `AVG` / `MIN` / `MAX`。迁移普通 SQL 时，第一处非聚合表达式就会撞上。
+- **`GROUP BY` / `ORDER BY` 的名字解析顺序与 SQLite 相反**。SQLite 先找真实列、再找 `SELECT` 别名；Larkflare 先找别名、再找真实列。`SELECT a AS b, COUNT(*) AS c FROM g GROUP BY b` 两者分组结果不同——SQLite 按表里的 `b` 列分组，Larkflare 按 `a` 分组。
+- **整数除法与 SQLite 一致**：`/` 在两个操作数都是整数时向下取整（`SUM(amount) / COUNT(*)` 得到整数），任一操作数是浮点时才是真除法。
+- **比较时的类型亲和是近似实现**：SQLite 按列的声明类型施加亲和性；Larkflare 没有列类型信息，只在「一边是数字、另一边是可解析为数字的字符串」时按数值比较。因此 `WHERE int_col = '5'` 能匹配上，与 SQLite 一致；但 `WHERE text_col = 5` 这类反向情形只有相等结果一致，排序结果不保证一致。
+- **并列的排序没有确定顺序**：`ORDER BY` 的排序键相同时，行的先后与 SQLite 一样不保证。测试里请补一个次级排序键。
+- **`results` 与 `raw()` 在 JOIN 同名列上不一致**：`raw()` 保留全部列，`results` 用 `Object.fromEntries` 组装，同名列会互相覆盖（SQLite 的 `results` 也只保留一个，但它的列清单仍是四个）。
 
 ## 数据映射
 
