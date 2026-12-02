@@ -8,11 +8,12 @@ import {
   ValidationError,
 } from '../../db/src/index.js'
 import { FakeFeishu } from '../../db/test/fake-feishu.js'
-import { createR2, type R2 } from '../src/index.js'
+import { createR2, R2_OBJECTS_SCHEMA, type R2 } from '../src/index.js'
 
 interface Context {
   fake: FakeFeishu
   r2: R2
+  credentials: { appId: string; appSecret: string }
   cleanup: () => Promise<void>
 }
 
@@ -31,6 +32,8 @@ async function setup(): Promise<Context> {
   return {
     fake,
     r2,
+    /** The same credentials, for a second client on the same fake. */
+    credentials: { appId: 'test-app', appSecret: 'test-secret' },
     cleanup: async () => {
       await client.close().catch(() => {})
       await fake.stop()
@@ -402,6 +405,90 @@ test('validates bucket names, keys, bodies, metadata and cursors', async () => {
       ValidationError,
     )
     await assert.rejects(bucket.listObjects({ cursor: '!!!' }), ValidationError)
+  } finally {
+    await context.cleanup()
+  }
+})
+
+test('concurrent puts of one key leave exactly one row', async () => {
+  const context = await setup()
+  try {
+    const bucket = await context.r2.createBucket('racing')
+    await Promise.all([
+      bucket.putObject('same.bin', Buffer.from('first')),
+      bucket.putObject('same.bin', Buffer.from('second')),
+    ])
+
+    // Bitable has no unique index, so two puts that both miss the lookup
+    // would leave two rows for one key — and the first delete would only
+    // remove one of them.
+    const listed = await bucket.listObjects()
+    assert.equal(listed.objects.length, 1)
+  } finally {
+    await context.cleanup()
+  }
+})
+
+test('putting identical bytes again does not upload a second copy', async () => {
+  const context = await setup()
+  try {
+    const bucket = await context.r2.createBucket('idempotent')
+    const bytes = Buffer.from('the very same bytes')
+
+    const first = await bucket.putObject('doc.html', bytes)
+    const uploadsAfterFirst = context.fake.callsMatching('POST', '/medias/upload_all').length
+
+    const second = await bucket.putObject('doc.html', bytes)
+
+    // Feishu exposes no media-delete API, so a redundant upload would be
+    // orphaned in Drive for good.
+    assert.equal(context.fake.callsMatching('POST', '/medias/upload_all').length, uploadsAfterFirst)
+    assert.equal(second.fileToken, first.fileToken)
+    assert.equal(second.etag, first.etag)
+
+    const listed = await bucket.listObjects()
+    assert.equal(listed.objects.length, 1)
+    assert.equal((await bucket.getObject('doc.html')).body.toString('utf8'), 'the very same bytes')
+  } finally {
+    await context.cleanup()
+  }
+})
+
+test('delete removes every row for a key, so an object cannot outlive its own delete', async () => {
+  const context = await setup()
+  try {
+    const bucket = await context.r2.createBucket('duplicates')
+    await bucket.putObject('doc.html', Buffer.from('body'))
+    const head = await bucket.headObject('doc.html')
+
+    // A second client with a cold location cache writes a second row for
+    // the same key. Bitable has no unique index, which is what allows it.
+    const other = createClient({
+      appId: context.credentials.appId,
+      appSecret: context.credentials.appSecret,
+      domain: context.fake.url,
+      bitableQps: 100,
+      driveQps: 100,
+      batchWindowMs: 0,
+      catalogFlushMs: 0,
+    })
+    const otherTable = other.useDatabase('r2:duplicates').defineTable('objects', R2_OBJECTS_SCHEMA)
+    await otherTable.ensure()
+    await otherTable.insertOne({
+      _id: 'doc.html',
+      data: [{ file_token: head.fileToken }],
+      size: head.size,
+      etag: head.etag,
+      content_type: head.contentType,
+      metadata: head.metadata,
+      updated_at: new Date(),
+    })
+
+    assert.equal((await bucket.listObjects()).objects.length, 2)
+
+    assert.equal(await bucket.deleteObject('doc.html'), true)
+    assert.equal((await bucket.listObjects()).objects.length, 0)
+    await assert.rejects(bucket.getObject('doc.html'), NotFoundError)
   } finally {
     await context.cleanup()
   }

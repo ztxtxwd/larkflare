@@ -61,6 +61,16 @@ export function validateKey(key: unknown): asserts key is string {
   }
 }
 
+/** FNV-1a over the key's UTF-8 bytes, folded into a mutex stripe index. */
+export function stripeIndex(key: string, stripes: number): number {
+  let hash = 0x811c9dc5
+  for (const byte of Buffer.from(key, 'utf8')) {
+    hash ^= byte
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0) % stripes
+}
+
 /** Opaque base64url cursor holding the last emitted key. */
 export function encodeCursor(key: string): string {
   return Buffer.from(key, 'utf8').toString('base64url')

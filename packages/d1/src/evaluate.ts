@@ -136,8 +136,17 @@ function evaluateBinary(
       if (op === '+') return a + b
       if (op === '-') return a - b
       if (op === '*') return a * b
-      if (op === '/') return b === 0 ? null : a / b
-      return b === 0 ? null : a % b
+      if (op === '/') {
+        if (b === 0) return null
+        const quotient = a / b
+        // SQLite integer-divides when both operands are integers, so
+        // SUM(amount) / COUNT(*) averages in whole units rather than
+        // fractions.
+        return Number.isInteger(a) && Number.isInteger(b) ? Math.trunc(quotient) : quotient
+      }
+      if (b === 0) return null
+      // SQLite casts both operands to integers before the modulo.
+      return Math.trunc(a) % Math.trunc(b)
     }
     case '||':
       return sqlText(left) + sqlText(right)
@@ -204,8 +213,30 @@ function asComparable(value: unknown): number | string | Uint8Array | null {
   return null
 }
 
+/**
+ * SQLite applies the column's affinity before comparing, so an INTEGER
+ * column matches the text '5'. The column type is not available here, so the
+ * closest safe approximation is: when one side is a number and the other is
+ * a string that is a well-formed number, compare them numerically.
+ */
+function numericAffinity(left: unknown, right: unknown): [number, number] | null {
+  if (typeof left === 'number' && typeof right === 'string') {
+    const trimmed = right.trim()
+    const number = Number(trimmed)
+    if (trimmed !== '' && Number.isFinite(number)) return [left, number]
+  }
+  if (typeof right === 'number' && typeof left === 'string') {
+    const trimmed = left.trim()
+    const number = Number(trimmed)
+    if (trimmed !== '' && Number.isFinite(number)) return [number, right]
+  }
+  return null
+}
+
 export function sqlEquals(left: unknown, right: unknown): boolean {
   if (sexprNull(left) || sexprNull(right)) return false
+  const numeric = numericAffinity(left, right)
+  if (numeric) return numeric[0] === numeric[1]
   const a = asComparable(left)
   const b = asComparable(right)
   if (a === null || b === null) {
@@ -228,6 +259,8 @@ export function sqlEquals(left: unknown, right: unknown): boolean {
 /** Compare two SQL values. NULL is caller-handled; mixed types compare by rank. */
 export function sqlCompare(left: unknown, right: unknown): number | null {
   if (sexprNull(left) || sexprNull(right)) return null
+  const numeric = numericAffinity(left, right)
+  if (numeric) return numeric[0] === numeric[1] ? 0 : numeric[0] < numeric[1] ? -1 : 1
   const a = asComparable(left)
   const b = asComparable(right)
   if (a === null || b === null) {

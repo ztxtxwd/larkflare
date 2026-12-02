@@ -10,6 +10,7 @@ export {
   NotFoundError,
   UnsupportedError,
   FeishuApiError,
+  isRecordGone,
 } from './errors.js'
 export type {
   AttachmentMetadata,

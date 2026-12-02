@@ -85,3 +85,31 @@ export function isTableNotFound(err: unknown): boolean {
 export function isFieldNameConflict(err: unknown): boolean {
   return err instanceof FeishuApiError && err.apiCode === 1254014
 }
+
+/**
+ * Codes that mean "the thing you addressed is gone", not "your request was
+ * bad". Feishu reports a deleted record as 1254043 (RecordIdNotFound); the
+ * others cover a missing base or table.
+ *
+ * Every code here has to be handled as "absent" rather than "failed": a read
+ * of a deleted row must come back empty, and a write to a deleted row must be
+ * allowed to recreate it.
+ */
+const GONE_CODES = new Set([1254002, 1254040, 1254041, 1254043])
+
+/**
+ * True when the error means the addressed record, table or base no longer
+ * exists.
+ *
+ * This lives in one place on purpose. The same "is it gone?" question is asked
+ * by the row lookup path and by the catalog self-heal path, and they used to
+ * keep separate code lists — which is how 1254043 ended up handled in one and
+ * missing from the other.
+ */
+export function isRecordGone(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const candidate = err as { apiCode?: unknown; code?: unknown; status?: unknown }
+  const code = Number(candidate.apiCode ?? candidate.code)
+  if (Number.isFinite(code) && GONE_CODES.has(code)) return true
+  return candidate.status === 404
+}

@@ -75,6 +75,23 @@ const DEFAULT_PAGE_SIZE = 500
 const MAX_ID_CHUNK = 100
 
 /**
+ * Serialises asynchronous work on one shared queue.
+ *
+ * D1 has no transactions and Bitable has no unique index, so a write that
+ * reads before it writes — allocating the next row id, or checking a UNIQUE
+ * constraint — has to be held against other writers in the same process.
+ */
+class Mutex {
+  private tail: Promise<unknown> = Promise.resolve()
+
+  runExclusive<T>(fn: () => Promise<T> | T): Promise<T> {
+    const run = this.tail.then(fn, fn)
+    this.tail = run.catch(() => undefined)
+    return run
+  }
+}
+
+/**
  * A relational database backed by one Larkflare DB (one Bitable Base). SQL
  * tables are DB tables; the D1 schema catalog lives in the reserved
  * `__d1_schema` table.
@@ -87,6 +104,8 @@ export class D1Database {
   private readonly handles = new Map<string, DbTable<Document>>()
   private schemaTable?: DbTable<Document>
   private ready?: Promise<void>
+  /** Serialises statements that read before they write. */
+  private readonly writeMutex = new Mutex()
 
   constructor(db: DbDatabase, options: D1DatabaseOptions = {}) {
     this.db = db
@@ -300,6 +319,13 @@ export class D1Database {
   // -------------------------------------------------------------------------
 
   private async insert(statement: InsertStatement, params: unknown[], started: number): Promise<InternalExecution> {
+    // The row id is allocated from the current maximum, and a UNIQUE
+    // constraint is checked by reading before writing. Both need to see the
+    // other writers' rows, so the whole statement is held against them.
+    return this.writeMutex.runExclusive(() => this.insertLocked(statement, params, started))
+  }
+
+  private async insertLocked(statement: InsertStatement, params: unknown[], started: number): Promise<InternalExecution> {
     const definition = this.requireTable(statement.table)
     const table = this.handleFor(definition)
     const target = this.resolveInsertColumns(definition, statement.columns)
@@ -642,7 +668,10 @@ export class D1Database {
     const having = statement.having ? substituteAliases(statement.having, aliases) : undefined
     const orderBy = statement.orderBy.map((order) => ({
       ...order,
-      expr: substituteAliases(order.expr, aliases),
+      expr: substituteAliases(
+        resolveOrderOrdinal(order.expr, statement.items, scope),
+        aliases,
+      ),
     }))
     const hasAggregates =
       statementHasAggregates(statement) ||
@@ -1520,6 +1549,30 @@ function flipOperator(op: string): string {
 
 function literalOf(value: unknown): SqlExpr {
   return { type: 'literal', value: value as never }
+}
+
+/**
+ * `ORDER BY 1` sorts by the first select item. Left alone it sorts by the
+ * constant 1, which raises no error but silently returns the rows in
+ * whatever order they arrived in.
+ */
+function resolveOrderOrdinal(
+  expr: SqlExpr,
+  items: SelectItem[],
+  scope: QueryScope,
+): SqlExpr {
+  if (expr.type !== 'literal' || typeof expr.value !== 'number') return expr
+  const position = expr.value
+  if (!Number.isInteger(position) || position < 1) return expr
+  const item = items[position - 1]
+  if (item && item.kind === 'expr' && item.expr) return item.expr
+  // `SELECT *` names no item to point at, so fall back to the first column
+  // the scope exposes.
+  if (items.length === 1 && items[0]?.kind === 'star') {
+    const first = scope.starColumns()[0]
+    if (first) return { type: 'column', name: first.label }
+  }
+  return expr
 }
 
 function selectAliases(items: SelectItem[]): Map<string, SqlExpr> {
