@@ -1,6 +1,6 @@
 {
   "name": "@larkflare/d1",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Larkflare D1: a relational SQL database over Feishu/Lark Bitable with a Cloudflare D1-style API",
   "license": "MIT",
   "repository": {

@@ -1,6 +1,6 @@
 {
   "name": "@larkflare/kv",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Larkflare KV: a Cloudflare Workers KV-style key-value store over Feishu/Lark Bitable",
   "license": "MIT",
   "repository": {

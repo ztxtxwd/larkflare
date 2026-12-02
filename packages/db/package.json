@@ -1,6 +1,6 @@
 {
   "name": "@larkflare/db",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Larkflare DB: a headless, zero-provisioning serverless NoSQL database engine built on Feishu/Lark Bitable",
   "license": "MIT",
   "repository": {

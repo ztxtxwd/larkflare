@@ -1,6 +1,6 @@
 {
   "name": "@larkflare/r2",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Larkflare R2: S3-style object storage over Feishu/Lark Drive, backed by Bitable attachment media",
   "license": "MIT",
   "repository": {
