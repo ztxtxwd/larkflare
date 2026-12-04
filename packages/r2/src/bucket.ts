@@ -26,7 +26,6 @@ import {
 export interface R2BucketContext {
   name: string
   client: Larkflare
-  uploadMutex: Mutex
   publicUrls: PublicUrlPool
   listScanLimit: number
 }
@@ -222,11 +221,17 @@ function objectNotFound(key: string, bucket: string): NotFoundError {
   return new NotFoundError(`Object "${key}" not found in bucket "${bucket}"`, { code: 'NoSuchKey' })
 }
 
-function attachmentToken(value: unknown, key: string, bucket: string): string {
-  const token = firstAttachmentToken(value)
+function storedFileToken(row: Document): string | undefined {
+  const token = row.token
+  if (typeof token === 'string' && token.length > 0) return token
+  return firstAttachmentToken(row.data)
+}
+
+function rowFileToken(row: Document, key: string, bucket: string): string {
+  const token = storedFileToken(row)
   if (!token) {
     throw new LarkflareError(
-      `Object "${key}" in bucket "${bucket}" has an empty attachment cell; re-upload the object`,
+      `Object "${key}" in bucket "${bucket}" has no media token; re-upload the object`,
       { code: 'InvalidAttachment' },
     )
   }
@@ -277,14 +282,14 @@ export class R2Bucket {
   readonly name: string
 
   private readonly client: Larkflare
-  private readonly uploadMutex: Mutex
   private readonly publicUrls: PublicUrlPool
   private readonly listScanLimit: number
 
   /**
-   * Serialises the find-then-write half of a put per key. Feishu media
-   * uploads are already serialised by `uploadMutex`, but the row lookup and
+   * Serialises the find-then-write half of a put per key. The row lookup and
    * the row write are two separate calls and have to be atomic together.
+   * Media uploads are paced by the client's `driveQps` token bucket and may
+   * overlap; Feishu's 5 QPS limit is enforced there.
    */
   private readonly writeStripes = Array.from({ length: WRITE_STRIPES }, () => new Mutex())
 
@@ -295,7 +300,6 @@ export class R2Bucket {
   constructor(context: R2BucketContext) {
     this.name = context.name
     this.client = context.client
-    this.uploadMutex = context.uploadMutex
     this.publicUrls = context.publicUrls
     this.listScanLimit = context.listScanLimit
   }
@@ -359,7 +363,7 @@ export class R2Bucket {
     const stripe = this.writeStripes[stripeIndex(key, this.writeStripes.length)]!
     return stripe.runExclusive(async () => {
       const existing = await this.findObject(table, key)
-      const existingToken = existing ? firstAttachmentToken(existing.data) : undefined
+      const existingToken = existing ? storedFileToken(existing) : undefined
 
       // Byte-identical content is already stored: reuse its media instead of
       // uploading a second copy. Feishu exposes no media-delete API, so every
@@ -371,7 +375,7 @@ export class R2Bucket {
 
       const lastModified = new Date()
       const fields = {
-        data: [{ file_token: fileToken }],
+        token: fileToken,
         size: bytes.byteLength,
         etag,
         content_type: contentType,
@@ -380,13 +384,13 @@ export class R2Bucket {
       }
 
       if (existing) {
-        await table.updateOne({ _id: key }, fields)
+        await table.updateOne(key, fields)
       } else {
         try {
           await table.insertOne({ _id: key, ...fields })
         } catch (error) {
           if (!isDuplicateIdError(error)) throw error
-          await table.updateOne({ _id: key }, fields)
+          await table.updateOne(key, fields)
         }
       }
 
@@ -404,14 +408,12 @@ export class R2Bucket {
 
   private async uploadMedia(bytes: Buffer, fileName: string, contentType: string): Promise<string> {
     const parentType = mediaType(contentType).startsWith('image/') ? 'bitable_image' : 'bitable_file'
-    const uploaded = await this.uploadMutex.runExclusive(() =>
-      this.client.uploadMedia({
-        parentToken: this.requireBaseToken(),
-        bytes,
-        fileName,
-        parentType,
-      }),
-    )
+    const uploaded = await this.client.uploadMedia({
+      parentToken: this.requireBaseToken(),
+      bytes,
+      fileName,
+      parentType,
+    })
     return uploaded.fileToken
   }
 
@@ -422,7 +424,7 @@ export class R2Bucket {
     if (!row) throw objectNotFound(key, this.name)
     return {
       ...metadataFromRow(key, row, undefined),
-      fileToken: attachmentToken(row.data, key, this.name),
+      fileToken: rowFileToken(row, key, this.name),
     }
   }
 
@@ -431,7 +433,7 @@ export class R2Bucket {
     const table = await this.objects()
     const row = await this.findObject(table, key)
     if (!row) throw objectNotFound(key, this.name)
-    const fileToken = attachmentToken(row.data, key, this.name)
+    const fileToken = rowFileToken(row, key, this.name)
     // Download directly rather than through BlobManager's 128-entry cache so
     // large objects are not retained in memory by the shared client.
     const body = await this.client.downloadMedia(fileToken)
@@ -451,8 +453,11 @@ export class R2Bucket {
     // one of them would leave the object readable after its own delete.
     const result = await table.deleteMany({ _id: key })
     for (const row of rows) {
-      const fileToken = firstAttachmentToken(row.data)
+      const fileToken = storedFileToken(row)
       if (fileToken) this.publicUrls.invalidate(fileToken)
+      // A row overwritten by this version keeps its legacy attachment token.
+      const legacyToken = firstAttachmentToken(row.data)
+      if (legacyToken && legacyToken !== fileToken) this.publicUrls.invalidate(legacyToken)
     }
     return result.deletedCount > 0
   }
@@ -540,7 +545,7 @@ export class R2Bucket {
     const table = await this.objects()
     const row = await this.findObject(table, key)
     if (!row) throw objectNotFound(key, this.name)
-    return this.publicUrls.get(attachmentToken(row.data, key, this.name))
+    return this.publicUrls.get(rowFileToken(row, key, this.name))
   }
 
   async getPublicUrls(keys: string[]): Promise<Record<string, string>> {
@@ -557,7 +562,7 @@ export class R2Bucket {
     uniqueKeys.forEach((key, index) => {
       const row = rows[index]
       if (!row || row._id !== key) throw objectNotFound(key, this.name)
-      tokens.set(key, attachmentToken(row.data, key, this.name))
+      tokens.set(key, rowFileToken(row, key, this.name))
     })
 
     const urls = await Promise.all(uniqueKeys.map((key) => this.publicUrls.get(tokens.get(key)!)))

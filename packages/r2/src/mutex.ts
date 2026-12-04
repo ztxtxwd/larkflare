@@ -1,7 +1,4 @@
-/**
- * Serialises asynchronous work on one shared queue. Feishu requires media
- * upload prepare/part/finish calls to run without overlap.
- */
+/** Serialises asynchronous work on one shared queue. */
 export class Mutex {
   private tail: Promise<unknown> = Promise.resolve()
 

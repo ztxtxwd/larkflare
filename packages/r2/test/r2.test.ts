@@ -103,6 +103,64 @@ test('put/head/get roundtrip, and the upload Feishu receives', async () => {
   }
 })
 
+test('stores the media token as text and leaves the legacy attachment column empty', async () => {
+  const context = await setup()
+  try {
+    const bucket = await context.r2.createBucket('token-column')
+    const put = await bucket.putObject('a.txt', Buffer.from('text token'))
+
+    const base = [...context.fake.bases.values()].find(
+      (candidate) => candidate.name === 'larkflare:r2:token-column',
+    )
+    assert.ok(base, 'expected the bucket Base')
+    const table = [...base.tables.values()].find((candidate) => candidate.name === 'objects')
+    assert.ok(table, 'expected the objects table')
+    assert.equal(table.fields.find((field) => field.field_name === 'token')?.type, 1)
+    assert.equal(table.fields.find((field) => field.field_name === 'data')?.type, 17)
+
+    const record = [...table.records.values()].find((candidate) => candidate.fields._id === 'a.txt')
+    assert.ok(record, 'expected the object row')
+    assert.equal(record.fields.token, put.fileToken)
+    assert.equal(record.fields.data, undefined)
+  } finally {
+    await context.cleanup()
+  }
+})
+
+test('reads objects written by older versions through the attachment column', async () => {
+  const context = await setup()
+  try {
+    const bucket = await context.r2.createBucket('legacy')
+    // A legacy row references media through the attachment field only.
+    const database = context.r2.client.useDatabase('r2:legacy')
+    const token = await context.r2.client.uploadMedia({
+      parentToken: await database.getToken(),
+      bytes: Buffer.from('legacy bytes'),
+      fileName: 'legacy.bin',
+    })
+    const table = database.defineTable('objects', R2_OBJECTS_SCHEMA)
+    await table.ensure()
+    await table.insertOne({
+      _id: 'legacy.bin',
+      data: [{ file_token: token.fileToken }],
+      size: 12,
+      etag: sha256Hex(Buffer.from('legacy bytes')),
+      content_type: 'application/octet-stream',
+      metadata: {},
+      updated_at: new Date(),
+    })
+
+    const head = await bucket.headObject('legacy.bin')
+    assert.equal(head.fileToken, token.fileToken)
+    assert.deepEqual((await bucket.getObject('legacy.bin')).body, Buffer.from('legacy bytes'))
+    const url = await bucket.getPublicUrl('legacy.bin')
+    const response = await fetch(url)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from('legacy bytes'))
+  } finally {
+    await context.cleanup()
+  }
+})
+
 test('infers image content type, parent type and file extension', async () => {
   const context = await setup()
   try {
@@ -216,7 +274,7 @@ test('getPublicUrl returns a working unauthenticated link and batches lookups', 
   }
 })
 
-test('getPublicUrl separates missing rows from empty attachment cells', async () => {
+test('getPublicUrl separates missing rows from rows without a media token', async () => {
   const context = await setup()
   try {
     const bucket = await context.r2.createBucket('empty-cell')
@@ -230,6 +288,7 @@ test('getPublicUrl separates missing rows from empty attachment cells', async ()
     assert.ok(table, 'expected the objects table')
     const record = [...table.records.values()].find((candidate) => candidate.fields._id === 'present.txt')
     assert.ok(record, 'expected the object row')
+    record.fields.token = ''
     record.fields.data = []
 
     await assert.rejects(
@@ -237,7 +296,7 @@ test('getPublicUrl separates missing rows from empty attachment cells', async ()
       (error: unknown) =>
         error instanceof LarkflareError &&
         !(error instanceof NotFoundError) &&
-        /attachment/.test(error.message),
+        (error as LarkflareError).code === 'InvalidAttachment',
     )
     await assert.rejects(
       bucket.getPublicUrl('absent.txt'),

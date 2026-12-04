@@ -5,7 +5,7 @@
 
 **Larkflare R2：飞书云盘上的 S3 风格对象存储。**
 
-这是 Larkflare 对标 Cloudflare R2 的对象存储产品：桶是 Larkflare DB 数据库，对象是 Bitable 中的一行加一个附件素材；没有 S3、MinIO 或任何外部对象存储。
+这是 Larkflare 对标 Cloudflare R2 的对象存储产品：桶是 Larkflare DB 数据库，对象是 Bitable 中的一行加一个 Base 媒体素材；没有 S3、MinIO 或任何外部对象存储。
 
 > **从 `@larkbase/r2` 升级？** 包名改为 `@larkflare/r2`；旧桶数据库 Base（`larkbase:r2:<bucket>`）会被 DB 的目录按旧前缀自动收养，无需迁移。
 
@@ -14,7 +14,7 @@
 - **可分享链接**：`getPublicUrl` 返回飞书签发的临时下载链接，24 小时内可直接 `fetch`，不需要 tenant token。
 - **存储位置**：对象字节存在飞书云盘，元数据存在 Bitable 行里；覆盖写复用同一行，不会新增重复行。
 
-为什么用 Bitable 附件而不是纯云空间文件夹？飞书官方的 `batch_get_tmp_download_url` 只对云文档媒体签发临时链接，对云空间普通资源文件不生效（"本接口仅支持下载云文档而非云空间中的资源文件"），而 Bitable 附件素材正好属于前者，所以不必自建下载代理就能实现 `getPublicUrl`。
+为什么用 Base 媒体而不是纯云空间文件夹？飞书官方的 `batch_get_tmp_download_url` 只对云文档媒体签发临时链接，对云空间普通资源文件不生效（"本接口仅支持下载云文档而非云空间中的资源文件"），而挂在 Base 下的媒体素材（`parent_type=bitable_file`）正好属于前者，所以不必自建下载代理就能实现 `getPublicUrl`。行里只需保存 `file_token` 文本即可，**不需要**把素材绑定到 Bitable 附件字段——绑定附件会让飞书在每次写行时重新处理文件，明显拖慢写入。
 
 ```bash
 pnpm add @larkflare/r2 @larkflare/db
@@ -108,8 +108,9 @@ const r2 = createR2({ client, listScanLimit: 200_000 })
 | 桶 `photos` | 数据库 Base `larkflare:r2:photos`（Larkflare 逻辑名 `r2:photos`） |
 | 桶内表 | `objects` 一张表 |
 | 对象 key | 行的 `_id`，一 key 一行 |
-| 对象正文 | Bitable 附件素材（`bitable_file`，`image/*` 用 `bitable_image`） |
-| 行字段 | `data` 附件、`size` 数字、`etag` 文本、`content_type` 文本、`metadata` JSON、`updated_at` 日期 |
+| 对象正文 | Base 媒体素材（`parent_type=bitable_file`，`image/*` 用 `bitable_image`） |
+| 行字段 | `token` 文本（`file_token`）、`size` 数字、`etag` 文本、`content_type` 文本、`metadata` JSON、`updated_at` 日期 |
+| 旧版行 | `data` 附件列；新代码只读不写，用于兼容升级前的桶 |
 
 `etag` 是正文字节的 SHA-256（小写十六进制）。写对象时按 key 先 `get` 再 `update`，因此重复写同一个 key 只保留一行；对象 key 是不透明字符串，不参与路径拆分，也不用于文件名查找。
 
@@ -129,6 +130,8 @@ const r2 = createR2({ client, listScanLimit: 200_000 })
 
 - **空文件**：飞书素材上传拒绝 0 字节文件，`putObject` 会在上传前抛 `ValidationError`。
 - **覆盖写会留下旧素材**：飞书没有删除素材的 API。覆盖同一个 key 会更新行并上传新素材，旧素材继续占用云盘空间。**内容完全相同的重复写入是例外**——此时复用已有素材，不再上传第二份。
+- **上传并发**：媒体上传由 `@larkflare/db` 的 `driveQps` 令牌桶限流，`createR2` 未复用外部 client 时默认设为飞书文档允许的 **5 QPS**；不同 key 的上传可以重叠，不再有进程级全局互斥。复用外部 `client` 时以该 client 的 `driveQps` 为准；需要完全串行时把它设为 `1`。
+- **冷启动**：首次操作会初始化 Larkflare 目录并发现/创建桶 Base（已有桶约 5 秒，新桶更久）。复用长生命周期 `R2`/`client` 实例，或设置 `catalogBaseToken` 固定目录 Base，可省掉目录发现的一次 `drive/v1/files` 往返；服务启动时先 `await r2.createBucket(name)` 预热。
 - **列表是 O(桶大小)**：Bitable 没有前缀索引，`listObjects` 会扫描整桶再在客户端排序、分组。超过 `listScanLimit` 时会抛错并提示调大该值。
 - **桶名规则**：3–63 个字符，仅小写字母、数字、点和连字符，首尾必须是字母或数字，不能含 `..`，不能是 IPv4 形状。
 - **key 规则**：非空、UTF-8 不超过 1024 字节、不能含 C0 控制字符或 DEL；其余字符（包括前导 `/`）原样保留。

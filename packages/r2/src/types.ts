@@ -4,10 +4,19 @@ import type { SchemaDefinition } from '@larkflare/db'
 export const R2_OBJECTS_TABLE = 'objects'
 
 /**
- * Row schema. `_id` is the object key; `data` references the Feishu media
- * upload; the remaining columns carry the S3-style object metadata.
+ * Row schema. `_id` is the object key; `token` stores the Feishu media
+ * file_token as plain text; the remaining columns carry the S3-style object
+ * metadata.
+ *
+ * `data` is the legacy attachment column. Rows written by older versions keep
+ * their media token there, and new writes leave it empty: binding media to a
+ * Bitable attachment field makes Feishu process the file again on every write,
+ * while a text token is enough for `drive/v1/medias/:token/download` and
+ * `batch_get_tmp_download_url`. The column stays declared so `ensure()` does
+ * not try to retype existing buckets.
  */
 export const R2_OBJECTS_SCHEMA: SchemaDefinition = {
+  token: 'text',
   data: 'attachment',
   size: 'number',
   etag: 'text',

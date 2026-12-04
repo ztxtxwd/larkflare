@@ -1,7 +1,6 @@
 import { createClient, ValidationError, type Larkflare, type LarkflareConfig } from '@larkflare/db'
 import { R2Bucket } from './bucket.js'
 import { isValidBucketName, validateBucketName } from './keys.js'
-import { Mutex } from './mutex.js'
 import { PublicUrlPool } from './public-url-pool.js'
 import type { R2BucketInfo } from './types.js'
 
@@ -33,18 +32,28 @@ function positiveInteger(value: number | undefined, name: string, fallback: numb
  * S3-style object storage over Feishu Drive.
  *
  * Each bucket is a Larkflare database named `r2:<bucket>`; each object is a row
- * in its `objects` table plus one Bitable attachment media file.
+ * in its `objects` table plus one Feishu media file. New rows store the media
+ * `file_token` in a text column (legacy rows use an attachment column), which
+ * avoids Bitable's attachment processing on every write.
  */
 export class R2 {
   readonly client: Larkflare
 
   private readonly buckets = new Map<string, R2Bucket>()
-  private readonly uploadMutex = new Mutex()
   private readonly publicUrls: PublicUrlPool
   private readonly listScanLimit: number
 
   constructor(options: R2Options) {
-    this.client = options.client ?? createClient(options)
+    if (options.client) {
+      this.client = options.client
+    } else {
+      const config: LarkflareConfig = { ...options }
+      // Feishu allows 5 drive-media requests per second. Using the documented
+      // ceiling matters now that uploads may overlap; callers can still
+      // override it through `driveQps`.
+      config.driveQps ??= 5
+      this.client = createClient(config)
+    }
     this.listScanLimit = positiveInteger(
       options.listScanLimit,
       'listScanLimit',
@@ -66,7 +75,6 @@ export class R2 {
       bucket = new R2Bucket({
         name,
         client: this.client,
-        uploadMutex: this.uploadMutex,
         publicUrls: this.publicUrls,
         listScanLimit: this.listScanLimit,
       })
